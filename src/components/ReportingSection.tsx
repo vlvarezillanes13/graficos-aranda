@@ -3,6 +3,7 @@ import type { IncidentItem } from '../types/incident'
 import { fetchDeliveryDatesForItems } from '../services/deliveryDatesService'
 import {
   downloadIncidentsXlsx,
+  fetchCloseDatesByItemId,
   getExportCounts,
 } from '../utils/exportXlsx'
 import {
@@ -77,7 +78,22 @@ export function ReportingSection({
     setError(null)
 
     try {
-      const dates = await fetchDeliveryDatesForItems(items)
+      const closedCount = items.filter((item) => item.isClosed).length
+      if (closedCount > 0) {
+        setProgress({ phase: 'history', done: 0, total: closedCount })
+      }
+
+      const [dates, closeDates] = await Promise.all([
+        fetchDeliveryDatesForItems(items),
+        fetchCloseDatesByItemId(items, (done, total) => {
+          setProgress({ phase: 'history', done, total })
+        }),
+      ])
+      setProgress({
+        phase: 'writing',
+        done: closedCount,
+        total: closedCount || 1,
+      })
       await downloadIncidentsXlsx(
         items,
         fetchedAt,
@@ -85,6 +101,7 @@ export function ReportingSection({
         urgentIds,
         stabilizationIds,
         stabilizationFrentes,
+        closeDates,
       )
     } catch (exportError) {
       setError(
@@ -201,8 +218,10 @@ export function ReportingSection({
                 Standby) con detalle, fechas en formato Excel, columnas
                 URGENTES y ESTABILIZACION (Sí/No según cada listado), columna
                 FRENTE (frente de los casos de estabilización), columna
-                DIAS RESUELTOS (días hábiles con feriados) y campos AFC. Genera
-                un archivo con hojas Todos, Abiertos, Cerrados y Feriados.
+                FECHA DE CIERRE (momento en que el historial pasa el estado a
+                Closed), columna DIAS RESUELTOS (días hábiles con feriados) y
+                campos AFC. Genera un archivo con hojas Todos, Abiertos,
+                Cerrados y Feriados.
               </p>
             </div>
 
@@ -227,9 +246,11 @@ export function ReportingSection({
               onClick={() => void handleExportAll()}
               disabled={disabled || isBusy || items.length === 0}
             >
-              {exporting === 'all'
-                ? 'Preparando XLSX...'
-                : `Descargar XLSX completo (${exportCounts.total})`}
+              {exporting === 'all' && progress
+                ? getProgressLabel(progress)
+                : exporting === 'all'
+                  ? 'Preparando XLSX...'
+                  : `Descargar XLSX completo (${exportCounts.total})`}
             </button>
           </article>
         )}
@@ -318,12 +339,12 @@ export function ReportingSection({
           </article>
         )}
 
-        {isBusy && progress && exporting === 'afc-resolved' && (
+        {isBusy && progress && (
           <div className="reporting-progress" aria-live="polite">
             <div
               className="reporting-progress-bar"
               style={{
-                width: `${Math.max(8, (progress.done / progress.total) * 100)}%`,
+                width: `${Math.max(8, progress.total > 0 ? (progress.done / progress.total) * 100 : 8)}%`,
               }}
             />
             <span>{getProgressLabel(progress)}</span>

@@ -1,7 +1,9 @@
 import type { WorkSheet } from 'xlsx'
 import { CHILEAN_HOLIDAY_RANGE } from '../config/chileanHolidays'
 import type { ItemDeliveryDates } from '../types/additionalField'
+import { fetchItemHistory } from '../services/itemHistoryService'
 import type { IncidentItem } from '../types/incident'
+import { findLatestClosedTimestamp } from './historyTransitions'
 import { getFrente, type FrenteMap } from './stabilizationCases'
 import {
   buildSpanishTextDateFormula,
@@ -18,7 +20,9 @@ type XlsxModule = typeof import('xlsx')
 
 const ESTADO_HEADER = 'ESTADO'
 const FECHA_APERTURA_HEADER = 'FECHA DE APERTURA'
+const FECHA_CIERRE_HEADER = 'FECHA DE CIERRE'
 const FECHA_ENTREGA_HEADER = 'FECHA DE ENTREGA'
+const HISTORY_FETCH_CONCURRENCY = 5
 const DIAS_RESUELTOS_HEADER = 'DIAS RESUELTOS'
 const DIAS_RESUELTOS_FORMAT = '0'
 const SIN_FECHA_DE_ENTREGA = 'SIN FECHA DE ENTREGA'
@@ -51,6 +55,7 @@ const EXPORT_HEADERS = [
 
 const DATE_HEADERS = new Set<string>([
   FECHA_APERTURA_HEADER,
+  FECHA_CIERRE_HEADER,
   FECHA_ENTREGA_HEADER,
   'FECHA ENTREGA TEST',
   'FECHA GESTIÓN AFC',
@@ -92,19 +97,28 @@ function invalidExcelDateCheck(ref: string): string {
   return `OR(ISBLANK(${ref}),NOT(ISNUMBER(${ref})),${ref}<=0)`
 }
 
+function buildExportHeaders(includeCloseDate: boolean): string[] {
+  if (!includeCloseDate) return [...EXPORT_HEADERS]
+
+  const headers: string[] = [...EXPORT_HEADERS]
+  const aperturaIndex = headers.indexOf(FECHA_APERTURA_HEADER)
+  headers.splice(aperturaIndex + 1, 0, FECHA_CIERRE_HEADER)
+  return headers
+}
+
 function itemToExportRow(
   item: IncidentItem,
   deliveryDatesById?: Map<number, ItemDeliveryDates>,
   urgentIdSet?: Set<string>,
   stabilizationIdSet?: Set<string>,
   stabilizationFrentes?: FrenteMap,
+  closeDatesById?: Map<number, number | null>,
 ): ExportRow {
   const ticketId = item.idByProject.trim().toUpperCase()
   const isUrgent = urgentIdSet?.has(ticketId) ?? false
   const isStabilization = stabilizationIdSet?.has(ticketId) ?? false
   const deliveryDates = deliveryDatesById?.get(item.id)
-
-  return {
+  const row: ExportRow = {
     'ESTADO GENERAL': item.isClosed ? 'Cerrado' : 'Abierto',
     GRUPO: item.groupName,
     'N° TICKET': item.idByProject,
@@ -142,6 +156,60 @@ function itemToExportRow(
     ),
     [DIAS_RESUELTOS_HEADER]: '',
   }
+
+  if (closeDatesById) {
+    row[FECHA_CIERRE_HEADER] = formatSpanishExportDate(
+      closeDatesById.get(item.id) ?? null,
+    )
+  }
+
+  return row
+}
+
+async function mapWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<void>,
+  onProgress?: (done: number, total: number) => void,
+): Promise<void> {
+  if (items.length === 0) return
+
+  let nextIndex = 0
+  let completed = 0
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex
+      nextIndex += 1
+      await mapper(items[currentIndex])
+      completed += 1
+      onProgress?.(completed, items.length)
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
+  )
+}
+
+export async function fetchCloseDatesByItemId(
+  items: IncidentItem[],
+  onProgress?: (done: number, total: number) => void,
+): Promise<Map<number, number | null>> {
+  const closedItems = items.filter((item) => item.isClosed)
+  const dates = new Map<number, number | null>()
+
+  await mapWithConcurrency(
+    closedItems,
+    HISTORY_FETCH_CONCURRENCY,
+    async (item) => {
+      const history = await fetchItemHistory(item)
+      dates.set(item.id, findLatestClosedTimestamp(history))
+    },
+    onProgress,
+  )
+
+  return dates
 }
 
 function getHeaderIndex(headers: string[], name: string): number {
@@ -246,6 +314,7 @@ const COLUMN_WIDTHS: Record<string, number> = {
   CATEGORIA: 28,
   'SUB-CATEGORIA': 22,
   [FECHA_APERTURA_HEADER]: 22,
+  [FECHA_CIERRE_HEADER]: 22,
   [FECHA_ENTREGA_HEADER]: 26,
   'FECHA ENTREGA TEST': 22,
   'FECHA GESTIÓN AFC': 22,
@@ -254,8 +323,11 @@ const COLUMN_WIDTHS: Record<string, number> = {
   [DIAS_RESUELTOS_HEADER]: 18,
 }
 
-function applyColumnWidths(worksheet: WorkSheet): void {
-  worksheet['!cols'] = EXPORT_HEADERS.map((header) => ({
+function applyColumnWidths(
+  worksheet: WorkSheet,
+  headers: readonly string[],
+): void {
+  worksheet['!cols'] = headers.map((header) => ({
     wch: COLUMN_WIDTHS[header] ?? 18,
   }))
 }
@@ -267,12 +339,14 @@ function createExportWorksheet(
   urgentIds?: string[],
   stabilizationIds?: string[],
   stabilizationFrentes?: FrenteMap,
+  closeDatesById?: Map<number, number | null>,
 ) {
   const urgentIdSet = buildIdSet(urgentIds)
   const stabilizationIdSet = buildIdSet(stabilizationIds)
+  const headers = buildExportHeaders(closeDatesById != null)
   const worksheet =
     items.length === 0
-      ? XLSX.utils.aoa_to_sheet([[...EXPORT_HEADERS]])
+      ? XLSX.utils.aoa_to_sheet([headers])
       : XLSX.utils.json_to_sheet(
           items.map((item) =>
             itemToExportRow(
@@ -281,13 +355,14 @@ function createExportWorksheet(
               urgentIdSet,
               stabilizationIdSet,
               stabilizationFrentes,
+              closeDatesById,
             ),
           ),
-          { header: [...EXPORT_HEADERS] },
+          { header: headers },
         )
 
   applyDateFormatsAndDiasResueltos(XLSX, worksheet)
-  applyColumnWidths(worksheet)
+  applyColumnWidths(worksheet, headers)
 
   return worksheet
 }
@@ -307,6 +382,7 @@ export async function downloadIncidentsXlsx(
   urgentIds?: string[],
   stabilizationIds?: string[],
   stabilizationFrentes?: FrenteMap,
+  closeDatesById?: Map<number, number | null>,
 ): Promise<void> {
   if (items.length === 0) return
 
@@ -324,6 +400,7 @@ export async function downloadIncidentsXlsx(
       urgentIds,
       stabilizationIds,
       stabilizationFrentes,
+      closeDatesById,
     ),
     'Todos',
   )
@@ -336,6 +413,7 @@ export async function downloadIncidentsXlsx(
       urgentIds,
       stabilizationIds,
       stabilizationFrentes,
+      closeDatesById,
     ),
     'Abiertos',
   )
@@ -348,6 +426,7 @@ export async function downloadIncidentsXlsx(
       urgentIds,
       stabilizationIds,
       stabilizationFrentes,
+      closeDatesById,
     ),
     'Cerrados',
   )

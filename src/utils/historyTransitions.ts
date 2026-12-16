@@ -173,6 +173,35 @@ export function findEarliestStateTransition(
   return pickEarliestTransition(collectStateTransitions(entries, stateName))
 }
 
+/** Timestamp of the latest history entry that moves the ticket state to Closed. */
+export function findLatestClosedTimestamp(
+  entries: HistoryEntry[],
+): number | null {
+  let latest: HistoryTransition | null = null
+
+  for (const entry of entries) {
+    for (const detail of getHistoryDetails(entry)) {
+      if (!isTransitionToState(detail, 'Closed')) continue
+
+      const candidate: HistoryTransition = {
+        timestamp: entry.created,
+        entry,
+        detail,
+      }
+      if (
+        !latest ||
+        candidate.timestamp > latest.timestamp ||
+        (candidate.timestamp === latest.timestamp &&
+          candidate.entry.id > latest.entry.id)
+      ) {
+        latest = candidate
+      }
+    }
+  }
+
+  return latest?.timestamp ?? null
+}
+
 export function findFirstStateTransition(
   entries: HistoryEntry[],
   stateName: string,
